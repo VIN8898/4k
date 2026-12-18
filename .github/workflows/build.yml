@@ -1,0 +1,115 @@
+name: Build X1V 4K RRO Module
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-rro:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate or install Android SDK (API 35)
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDK/platforms/android-35/android.jar" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          ANDROID_JAR="$(ls -1 "$SDK"/platforms/android-35/android.jar "$SDK"/platforms/android-34/android.jar 2>/dev/null | head -n 1)"
+          BUILD_TOOLS="$(ls -1d "$SDK"/build-tools/35.* "$SDK"/build-tools/34.* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$ANDROID_JAR" ] || [ -z "$BUILD_TOOLS" ]; then
+            echo "Android SDK platform/build-tools not found under $SDK"
+            exit 1
+          fi
+          echo "ANDROID_JAR=$ANDROID_JAR" >> "$GITHUB_ENV"
+          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+
+      - name: Build static RRO overlay APK and KSU zip
+        run: |
+          mkdir -p dist work/rro/res/values work/build work/ksu/system/product/overlay
+
+          cat << 'EOF' > work/rro/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.custom.x1v4k.frameworkoverlay"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <overlay
+                  android:targetPackage="android"
+                  android:isStatic="true"
+                  android:priority="9999" />
+              <application android:hasCode="false" />
+          </manifest>
+          EOF
+
+          cat << 'EOF' > work/rro/res/values/integers.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <integer name="config_maxUiWidth">0</integer>
+          </resources>
+          EOF
+
+          "$BUILD_TOOLS/aapt2" compile --dir work/rro/res -o work/build/res.zip
+          "$BUILD_TOOLS/aapt2" link \
+            -o work/build/unsigned.apk \
+            -I "$ANDROID_JAR" \
+            --manifest work/rro/AndroidManifest.xml \
+            --min-sdk-version 31 \
+            --target-sdk-version 35 \
+            work/build/res.zip
+
+          keytool -genkeypair -v \
+            -keystore work/build/rro.keystore \
+            -storepass android -alias rrokey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=X1V4KRRO,O=Custom,C=CN"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 work/build/unsigned.apk work/build/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks work/build/rro.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias rrokey \
+            --out work/ksu/system/product/overlay/X1V4kFrameworkOverlay.apk \
+            work/build/aligned.apk
+
+          cat << 'EOF' > work/ksu/module.prop
+          id=x1v_4k_rro
+          name=X1V 4K Framework Overlay
+          version=v1.0.0
+          versionCode=100
+          author=Vincent
+          description=Pure static RRO overriding config_maxUiWidth=0 for Xperia 1 V (no Zygisk, no daemon, no App).
+          EOF
+
+          cat << 'EOF' > work/ksu/customize.sh
+          #!/system/bin/sh
+          ui_print "- Installing X1V 4K Framework Overlay (Pure RRO, Zero Zygisk)"
+          set_perm_recursive "$MODPATH" 0 0 0755 0644
+          set_perm_recursive "$MODPATH/system/product/overlay" 0 0 0755 0644
+          ui_print "- Soft reboot to load the overlay."
+          EOF
+
+          cat << 'EOF' > work/ksu/uninstall.sh
+          #!/system/bin/sh
+          wm size reset >/dev/null 2>&1
+          wm density reset >/dev/null 2>&1
+          EOF
+
+          chmod 0755 work/ksu/customize.sh work/ksu/uninstall.sh
+          (cd work/ksu && zip -r ../../dist/x1v-4k-rro.zip .)
+          ls -lh dist/
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: x1v-4k-rro
+          path: dist/x1v-4k-rro.zip
